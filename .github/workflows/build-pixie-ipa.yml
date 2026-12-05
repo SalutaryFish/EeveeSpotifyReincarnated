@@ -1,0 +1,196 @@
+name: Create Pixie IPA
+
+# One run: decrypted Spotify IPA + EeveeSpotify .deb -> Eevee + Pixie IPA.
+#   1. inject the .deb into the decrypted IPA (same as "Create IPA Packages")
+#   2. apply Pixie (NativeDownloads/tools/build_eevee_9192.py) for the
+#      matching Spotify target, auto-detected from the IPA
+#   3. finish: Safari extension, Watch strip, alt icons, zxPluginsInject copy
+#
+# Pixie must run between 1 and 3: it refuses any input whose entries differ
+# from its output in anything but the executable and EeveeSpotify.dylib.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL to a decrypted Spotify IPA (9.2.0 or 9.2.2)"
+        default: ""
+        required: true
+        type: string
+      tweak_url:
+        description: "Direct URL to an EeveeSpotify .deb (iphoneos-arm64)"
+        default: ""
+        required: true
+        type: string
+      upload_method:
+        description: "Where to upload the built IPA(s)"
+        default: "artifacts"
+        required: true
+        type: choice
+        options:
+          - artifacts
+          - filebin
+          - both
+
+permissions:
+  contents: read
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: 'latest-stable'
+
+      - uses: levibostian/action-hide-sensitive-inputs@v1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download IPA and .deb
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+          DEB_URL: ${{ inputs.tweak_url }}
+        run: |
+          curl --location --fail --silent --show-error "$IPA_URL" -o "$RUNNER_TEMP/spotify.ipa"
+          curl --location --fail --silent --show-error "$DEB_URL" -o "$RUNNER_TEMP/eevee.deb"
+          ipa_type=$(file --mime-type -b "$RUNNER_TEMP/spotify.ipa")
+          deb_type=$(file --mime-type -b "$RUNNER_TEMP/eevee.deb")
+          case "$ipa_type" in application/x-ios-app|application/zip) ;; *)
+            echo "::error::ipa_url is not an IPA ($ipa_type). Use a direct download link."; exit 1 ;; esac
+          [ "$deb_type" = "application/vnd.debian.binary-package" ] || {
+            echo "::error::tweak_url is not a .deb ($deb_type). Use a direct download link."; exit 1; }
+
+      - name: Detect Spotify version and Pixie target
+        run: |
+          SPOT_VERSION=$(unzip -p "$RUNNER_TEMP/spotify.ipa" 'Payload/Spotify.app/Info.plist' \
+              | plutil -extract CFBundleShortVersionString raw -)
+          TARGET="targets/spotify-${SPOT_VERSION}.json"
+          if [ ! -f "NativeDownloads/$TARGET" ]; then
+            echo "::error::Pixie has no target for Spotify $SPOT_VERSION. Supported: $(ls NativeDownloads/targets | sed 's/spotify-//; s/.json//' | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "Spotify $SPOT_VERSION -> $TARGET"
+          echo "SPOT_VERSION=$SPOT_VERSION" >> "$GITHUB_ENV"
+          echo "PIXIE_TARGET=$TARGET" >> "$GITHUB_ENV"
+
+      - name: Install build tools
+        run: |
+          brew install make dpkg ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          python3 -m pip install --upgrade git+https://github.com/asdfzxcvbn/pyzule-rw.git
+          ARCH=$(uname -m); [ "$ARCH" = "x86_64" ] && SUFFIX=macos-amd64 || SUFFIX=macos-arm64
+          sudo curl -fsSL "https://github.com/asdfzxcvbn/ipapatch/releases/latest/download/ipapatch.${SUFFIX}" \
+              -o /usr/local/bin/ipapatch
+          sudo chmod +x /usr/local/bin/ipapatch
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+      # ---- Step 1: Eevee ----------------------------------------------------
+
+      - name: "1/3 Inject EeveeSpotify"
+        run: |
+          DEB_EXTRACT="$RUNNER_TEMP/deb-extract"; mkdir -p "$DEB_EXTRACT"
+          dpkg-deb -R "$RUNNER_TEMP/eevee.deb" "$DEB_EXTRACT"
+          DYLIB_SRC=$(find "$DEB_EXTRACT" -name 'EeveeSpotify.dylib' | head -1)
+          BUNDLE_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSpotify.bundle' | head -1)
+          FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSwiftProtobuf.framework' | head -1)
+          [ -n "$DYLIB_SRC" ] || { echo "::error::No EeveeSpotify.dylib in the .deb"; exit 1; }
+          grep -q EeveePixieUpdateArtistDownloads "$DYLIB_SRC" || {
+            echo "::error::This EeveeSpotify.dylib has no Pixie hooks; use a 7.5.0+ .deb"; exit 1; }
+
+          INJECT=("$DYLIB_SRC")
+          [ -n "$FRAMEWORK_SRC" ] && INJECT+=("$FRAMEWORK_SRC")
+          [ -n "$BUNDLE_SRC" ]    && INJECT+=("$BUNDLE_SRC")
+          cyan -i "$RUNNER_TEMP/spotify.ipa" -o "$RUNNER_TEMP/eevee.ipa" \
+               -f "${INJECT[@]}" -c 9 -m 15.0 -du
+          echo "EEVEE_DYLIB=$DYLIB_SRC" >> "$GITHUB_ENV"
+
+      # ---- Step 2: Pixie ----------------------------------------------------
+
+      - name: "2/3 Apply Pixie"
+        run: |
+          # The committed generated headers belong to the default target (9.2.0);
+          # regenerate them for the detected one.
+          python3 NativeDownloads/tools/port/regenerate_headers.py
+          python3 NativeDownloads/tools/validate_eevee_9192.py
+          PIXIE_VERSION=$(python3 -c "import json;print(json.load(open('NativeDownloads/$PIXIE_TARGET'))['pixie_version'])")
+          mkdir -p Outputs/IPAS
+          OUT="Outputs/IPAS/EeveeSpotify-${SPOT_VERSION}-Pixie-v${PIXIE_VERSION}.ipa"
+          python3 NativeDownloads/tools/build_eevee_9192.py "$RUNNER_TEMP/eevee.ipa" \
+              --eevee-dylib "$EEVEE_DYLIB" --output "$OUT" > "$RUNNER_TEMP/pixie-build-report.json"
+          echo "OUT_IPA=$OUT" >> "$GITHUB_ENV"
+
+      # ---- Step 3: finish ---------------------------------------------------
+
+      - name: "3/3 Add Safari extension, strip Watch app"
+        run: |
+          EXT_DIR="$RUNNER_TEMP/OpenSpotifySafariExtension"
+          git clone --depth 1 https://github.com/BillyCurtis/OpenSpotifySafariExtension.git "$EXT_DIR"
+          [ -e "$EXT_DIR/OpenSpotifySafariExtension.appex" ] || { echo "appex not found" >&2; exit 1; }
+
+          WORK="$RUNNER_TEMP/finish"; rm -rf "$WORK"; mkdir -p "$WORK"
+          OUT_ABS="$PWD/$OUT_IPA"
+          (cd "$WORK" && unzip -q "$OUT_ABS")
+          mkdir -p "$WORK/Payload/Spotify.app/PlugIns"
+          rm -rf "$WORK/Payload/Spotify.app/PlugIns/OpenSpotifySafariExtension.appex"
+          cp -R "$EXT_DIR/OpenSpotifySafariExtension.appex" "$WORK/Payload/Spotify.app/PlugIns/"
+          rm -rf "$WORK/Payload/Spotify.app/com.apple.WatchPlaceholder" "$WORK/Payload/Spotify.app/Watch"
+          rm -f "$OUT_ABS"
+          (cd "$WORK" && zip -qry "$OUT_ABS" .)
+
+      - name: "3/3 Stage alternate app icons"
+        run: |
+          chmod +x Tools/alt-icons.sh
+          Tools/alt-icons.sh "$OUT_IPA"
+
+      - name: Setup Theos (for zxPluginsInject)
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: ${{ github.workspace }}/theos
+          submodules: recursive
+
+      - name: "3/3 Patched duplicate with zxPluginsInject"
+        run: |
+          chmod +x Tools/build-zxpi.sh
+          Tools/build-zxpi.sh
+          PATCHED_OUT="${OUT_IPA%.ipa}-patched.ipa"
+          cp "$OUT_IPA" "$PATCHED_OUT"
+          ipapatch --input "$PATCHED_OUT" --inplace --noconfirm --dylib packages/zxPluginsInject.dylib
+          echo "PATCHED_OUT=$PATCHED_OUT" >> "$GITHUB_ENV"
+          cp "$RUNNER_TEMP/pixie-build-report.json" Outputs/IPAS/
+
+      - name: Upload IPA artifact
+        if: ${{ inputs.upload_method == 'artifacts' || inputs.upload_method == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: EeveeSpotify-Pixie-IPA
+          path: |
+            ${{ env.OUT_IPA }}
+            ${{ env.PATCHED_OUT }}
+            Outputs/IPAS/pixie-build-report.json
+          if-no-files-found: error
+
+      - name: Upload IPA(s) to filebin.net
+        if: ${{ inputs.upload_method == 'filebin' || inputs.upload_method == 'both' }}
+        run: |
+          BIN="eevee-pixie-${{ github.run_id }}-${{ github.run_attempt }}"
+          echo "### 📦 filebin.net download" >> "$GITHUB_STEP_SUMMARY"
+          for IPA_PATH in "$OUT_IPA" "$PATCHED_OUT"; do
+            FILENAME=$(basename "$IPA_PATH")
+            curl -fsS -X POST -H "Content-Type: application/octet-stream" \
+                 --data-binary "@${IPA_PATH}" "https://filebin.net/${BIN}/${FILENAME}" >/dev/null
+            echo "- **${FILENAME}:** https://filebin.net/${BIN}/${FILENAME}" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "- _Filebin auto-deletes bins after a period of inactivity — download promptly._" >> "$GITHUB_STEP_SUMMARY"
