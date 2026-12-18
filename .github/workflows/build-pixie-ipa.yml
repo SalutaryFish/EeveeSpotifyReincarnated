@@ -61,7 +61,9 @@ jobs:
           IPA_URL: ${{ inputs.ipa_url }}
           DEB_URL: ${{ inputs.tweak_url }}
         run: |
-          curl --location --fail --silent --show-error "$IPA_URL" -o "$RUNNER_TEMP/spotify.ipa"
+          # Retries for ~5 min, so the IPA can be uploaded once the job has a runner instead of while it queues.
+          curl --location --fail --silent --show-error --retry 20 --retry-delay 15 --retry-all-errors \
+              "$IPA_URL" -o "$RUNNER_TEMP/spotify.ipa"
           curl --location --fail --silent --show-error "$DEB_URL" -o "$RUNNER_TEMP/eevee.deb"
           ipa_type=$(file --mime-type -b "$RUNNER_TEMP/spotify.ipa")
           deb_type=$(file --mime-type -b "$RUNNER_TEMP/eevee.deb")
