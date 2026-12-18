@@ -135,6 +135,7 @@
     "Diagnostics/TracePlatform.m",
     "Diagnostics/NativeKeyTrace.m",
     "Runtime/PixieBootstrap.m",
+    "Runtime/DeviceIdentity.m",
     "Diagnostics/JournalFormatting.m",
     "Artwork/ArtistArtworkLoader.m",
     "UI/ArtistDownloadComponents.m",
